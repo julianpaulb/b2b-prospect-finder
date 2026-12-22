@@ -21,6 +21,7 @@ import {
 import { CompanyRecord } from '../types';
 import { formatCurrencyUSD, formatNumber, buildLinkedInXrayUrl } from '../utils';
 import { browserDb } from '../browserEngine';
+import { apiUrl } from '../apiConfig';
 
 interface CompanyDrawerProps {
   companyId: number | null;
@@ -51,7 +52,6 @@ export const CompanyDrawer: React.FC<CompanyDrawerProps> = ({
   onSelectCompany,
 }) => {
   const [company, setCompany] = useState<CompanyRecord | null>(initialCompany);
-  const [loading, setLoading] = useState(false);
   const [roleFinderInput, setRoleFinderInput] = useState(activeJobTitle || 'VP Marketing');
   const [copiedReg, setCopiedReg] = useState(false);
 
@@ -62,14 +62,27 @@ export const CompanyDrawer: React.FC<CompanyDrawerProps> = ({
   }, [activeJobTitle]);
 
   useEffect(() => {
-    setCompany(initialCompany);
+    const mergeLocalContacts = (rec: CompanyRecord | null): CompanyRecord | null => {
+      if (!rec) return null;
+      const localContacts = browserDb.getContactsForCompany(rec);
+      if (localContacts.length === 0) return rec;
+      const existingIds = new Set((rec.contacts || []).map((c) => c.id));
+      return {
+        ...rec,
+        contacts: [
+          ...(rec.contacts || []),
+          ...localContacts.filter((c) => !existingIds.has(c.id)),
+        ],
+      };
+    };
+
+    setCompany(mergeLocalContacts(initialCompany));
     if (!companyId) return;
 
     let cancelled = false;
     const fetchDetail = async () => {
-      setLoading(true);
       try {
-        const res = await fetch(`/api/companies/${companyId}`, {
+        const res = await fetch(apiUrl(`/api/companies/${companyId}`), {
           headers: { 'X-App-Password': password },
         });
         if (
@@ -78,17 +91,10 @@ export const CompanyDrawer: React.FC<CompanyDrawerProps> = ({
           !cancelled
         ) {
           const fullData = await res.json();
-          setCompany(fullData);
-          return;
+          setCompany(mergeLocalContacts(fullData));
         }
-        throw new Error('Static mode');
       } catch {
-        if (!cancelled) {
-          const localDetail = browserDb.getCompanyDetail(companyId);
-          if (localDetail) setCompany(localDetail);
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
+        // Keep initialCompany already loaded from search results
       }
     };
     fetchDetail();

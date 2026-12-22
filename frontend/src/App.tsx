@@ -28,6 +28,7 @@ import { FilterSidebar } from './components/FilterSidebar';
 import { CompanyDrawer } from './components/CompanyDrawer';
 import { DatasetModal } from './components/DatasetModal';
 import { browserDb } from './browserEngine';
+import { apiUrl } from './apiConfig';
 
 const INITIAL_FILTERS: SearchFilters = {
   searchMode: 'combined',
@@ -41,7 +42,7 @@ const INITIAL_FILTERS: SearchFilters = {
   employeeBrackets: [],
   revenueMin: '',
   revenueMax: '',
-  sortBy: 'revenue_desc',
+  sortBy: 'employees_desc',
   page: 1,
 };
 
@@ -53,7 +54,6 @@ export function App() {
   });
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [authChecking, setAuthChecking] = useState<boolean>(true);
-  const [isStaticCloudMode, setIsStaticCloudMode] = useState<boolean>(false);
   const [loginInput, setLoginInput] = useState<string>('');
   const [loginError, setLoginError] = useState<string | null>(null);
 
@@ -66,48 +66,39 @@ export function App() {
 
   const [companies, setCompanies] = useState<CompanyRecord[]>([]);
   const [totalCompanies, setTotalCompanies] = useState<number>(0);
-  const [localStreamedCount, setLocalStreamedCount] = useState<number>(0);
   const [totalPages, setTotalPages] = useState<number>(1);
   const [matchingContactsTotal, setMatchingContactsTotal] = useState<number>(0);
   const [loadingCompanies, setLoadingCompanies] = useState<boolean>(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [exportingCsv, setExportingCsv] = useState<boolean>(false);
 
   const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
   const [isDatasetModalOpen, setIsDatasetModalOpen] = useState<boolean>(false);
   const [selectedCompany, setSelectedCompany] = useState<CompanyRecord | null>(null);
-  const [liveApiSearching, setLiveApiSearching] = useState<boolean>(false);
-  const [streamingMorePdl, setStreamingMorePdl] = useState<boolean>(false);
 
-  // Verify stored password or detect static GitHub Pages mode on mount
+  // Verify stored password against the authenticated Cloud Run API on mount
   useEffect(() => {
     const checkAuth = async () => {
+      if (!password.trim()) {
+        setIsAuthenticated(false);
+        setAuthChecking(false);
+        return;
+      }
       try {
-        const healthRes = await fetch('/api/health');
-        const isJson = (healthRes.headers.get('content-type') || '').includes('application/json');
-        if (!healthRes.ok || !isJson) {
-          throw new Error('Static GitHub Pages mode');
-        }
-
-        const res = await fetch('/api/auth/verify', {
+        const res = await fetch(apiUrl('/api/auth/verify'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ password: password }),
+          body: JSON.stringify({ password }),
         });
         if (res.ok) {
           setIsAuthenticated(true);
         } else {
+          localStorage.removeItem(STORAGE_KEY);
+          setPassword('');
           setIsAuthenticated(false);
         }
       } catch {
-        // Running on GitHub Pages / static hosting: initialize in-browser CC0 + PDL 32.3M streaming engine
-        setIsStaticCloudMode(true);
-        if (password) {
-          setIsAuthenticated(true);
-        } else {
-          // Unlock automatically or accept zoominfo2026
-          localStorage.setItem(STORAGE_KEY, 'zoominfo2026');
-          setPassword('zoominfo2026');
-          setIsAuthenticated(true);
-        }
+        setIsAuthenticated(false);
       } finally {
         setAuthChecking(false);
       }
@@ -119,18 +110,12 @@ export function App() {
     e.preventDefault();
     setLoginError(null);
     const trimmed = loginInput.trim();
-    if (isStaticCloudMode) {
-      if (trimmed.length > 0) {
-        localStorage.setItem(STORAGE_KEY, trimmed);
-        setPassword(trimmed);
-        setIsAuthenticated(true);
-      } else {
-        setLoginError('Please enter an access password (e.g. zoominfo2026).');
-      }
+    if (!trimmed) {
+      setLoginError('Please enter your access password.');
       return;
     }
     try {
-      const res = await fetch('/api/auth/verify', {
+      const res = await fetch(apiUrl('/api/auth/verify'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: trimmed }),
@@ -139,14 +124,13 @@ export function App() {
         localStorage.setItem(STORAGE_KEY, trimmed);
         setPassword(trimmed);
         setIsAuthenticated(true);
+      } else if (res.status === 401) {
+        setLoginError('Invalid access password.');
       } else {
-        setLoginError('Invalid access key. Check your APP_PASSWORD environment variable.');
+        setLoginError(`Authentication service error (HTTP ${res.status}).`);
       }
     } catch {
-      localStorage.setItem(STORAGE_KEY, trimmed || 'zoominfo2026');
-      setPassword(trimmed || 'zoominfo2026');
-      setIsStaticCloudMode(true);
-      setIsAuthenticated(true);
+      setLoginError('Unable to reach the backend API. Please try again.');
     }
   };
 
@@ -154,82 +138,57 @@ export function App() {
     localStorage.removeItem(STORAGE_KEY);
     setPassword('');
     setLoginInput('');
+    setCompanies([]);
     setIsAuthenticated(false);
   };
 
   const fetchSyncStatus = useCallback(async () => {
     if (!isAuthenticated) return;
-    if (isStaticCloudMode) {
-      await browserDb.ensureInitialized();
-      setSyncStatus(browserDb.getStatus());
-      return;
-    }
     try {
-      const res = await fetch('/api/datasets/status', {
+      const res = await fetch(apiUrl('/api/datasets/status'), {
         headers: { 'X-App-Password': password },
       });
-      if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
-        const data: SyncStatusResponse = await res.json();
-        setSyncStatus(data);
+      if (res.status === 401) {
+        handleLogout();
         return;
       }
-      throw new Error('Static');
+      if (res.ok) {
+        const data: SyncStatusResponse = await res.json();
+        setSyncStatus(data);
+      }
     } catch {
-      await browserDb.ensureInitialized();
-      setSyncStatus(browserDb.getStatus());
+      // Status refresh is non-fatal
     }
-  }, [isAuthenticated, isStaticCloudMode, password]);
+  }, [isAuthenticated, password]);
 
   const fetchFacets = useCallback(async () => {
     if (!isAuthenticated) return;
-    if (isStaticCloudMode) {
-      await browserDb.ensureInitialized();
-      setFacets(browserDb.getFacets(filters.countries));
-      return;
-    }
     try {
       const countryParam =
         filters.countries.length > 0
           ? `?countries=${encodeURIComponent(filters.countries.join(','))}`
           : '';
-      const res = await fetch(`/api/filters${countryParam}`, {
+      const res = await fetch(apiUrl(`/api/filters${countryParam}`), {
         headers: { 'X-App-Password': password },
       });
-      if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
-        const data: FilterFacets = await res.json();
-        setFacets(data);
+      if (res.status === 401) {
+        handleLogout();
         return;
       }
-      throw new Error('Static');
+      if (res.ok) {
+        const data: FilterFacets = await res.json();
+        setFacets(data);
+      }
     } catch {
-      await browserDb.ensureInitialized();
-      setFacets(browserDb.getFacets(filters.countries));
+      // Non-fatal facet load error
     }
-  }, [isAuthenticated, isStaticCloudMode, password, filters.countries]);
+  }, [isAuthenticated, password, filters.countries]);
 
   const fetchCompanies = useCallback(async () => {
     if (!isAuthenticated) return;
     setLoadingCompanies(true);
+    setApiError(null);
     try {
-      if (isStaticCloudMode) {
-        await browserDb.ensureInitialized();
-        setLiveApiSearching(true);
-        try {
-          await browserDb.liveSearchExternalApis(filters);
-        } finally {
-          setLiveApiSearching(false);
-        }
-        const data = browserDb.searchCompanies(filters);
-        setCompanies(data.items);
-        setTotalCompanies(data.total);
-        setLocalStreamedCount(data.local_streamed_total ?? data.total);
-        setTotalPages(data.total_pages);
-        setMatchingContactsTotal(data.matching_contacts_total);
-        setSyncStatus(browserDb.getStatus());
-        setFacets(browserDb.getFacets(filters.countries));
-        return;
-      }
-
       const params = new URLSearchParams();
       params.set('search_mode', filters.searchMode);
       if (filters.q.trim()) params.set('q', filters.q.trim());
@@ -248,76 +207,38 @@ export function App() {
       params.set('page', String(filters.page));
       params.set('page_size', '50');
 
-      const res = await fetch(`/api/companies?${params.toString()}`, {
+      const res = await fetch(apiUrl(`/api/companies?${params.toString()}`), {
         headers: { 'X-App-Password': password },
       });
       if (res.status === 401) {
-        setIsAuthenticated(false);
+        handleLogout();
         return;
       }
-      if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
-        const data = await res.json();
-        setCompanies(data.items || []);
-        setTotalCompanies(data.total || 0);
-        setTotalPages(data.total_pages || 1);
-        setMatchingContactsTotal(data.matching_contacts_total || 0);
-        return;
+      if (!res.ok) {
+        throw new Error(`Search failed (HTTP ${res.status})`);
       }
-      throw new Error('Static');
-    } catch {
-      await browserDb.ensureInitialized();
-      setLiveApiSearching(true);
-      try {
-        await browserDb.liveSearchExternalApis(filters);
-      } finally {
-        setLiveApiSearching(false);
-      }
-      const data = browserDb.searchCompanies(filters);
-      setCompanies(data.items);
-      setTotalCompanies(data.total);
-      setLocalStreamedCount(data.local_streamed_total ?? data.total);
-      setTotalPages(data.total_pages);
-      setMatchingContactsTotal(data.matching_contacts_total);
-      setSyncStatus(browserDb.getStatus());
-      setFacets(browserDb.getFacets(filters.countries));
+      const data = await res.json();
+      const rawItems: CompanyRecord[] = data.items || [];
+      browserDb.indexCompanies(rawItems);
+      const enrichedItems = rawItems.map((comp) => {
+        const localContacts = browserDb.getContactsForCompany(comp);
+        if (localContacts.length === 0) return comp;
+        return {
+          ...comp,
+          contacts: [...(comp.contacts || []), ...localContacts],
+          matching_contacts: [...(comp.matching_contacts || []), ...localContacts],
+        };
+      });
+      setCompanies(enrichedItems);
+      setTotalCompanies(data.total || 0);
+      setTotalPages(data.total_pages || 1);
+      setMatchingContactsTotal(data.matching_contacts_total || 0);
+    } catch (err: any) {
+      setApiError(err?.message || 'Unable to query the backend search API.');
     } finally {
       setLoadingCompanies(false);
     }
-  }, [isAuthenticated, isStaticCloudMode, password, filters]);
-
-  const handleStreamMorePdl = async () => {
-    if (streamingMorePdl) return;
-    setStreamingMorePdl(true);
-    try {
-      browserDb.clearCache();
-      await browserDb.liveSearchExternalApis(filters, true);
-      setSyncStatus(browserDb.getStatus());
-      setFacets(browserDb.getFacets(filters.countries));
-      const refreshed = browserDb.searchCompanies(filters);
-      setCompanies(refreshed.items);
-      setTotalCompanies(refreshed.total);
-      setLocalStreamedCount(refreshed.local_streamed_total ?? refreshed.total);
-      setTotalPages(refreshed.total_pages);
-    } finally {
-      setStreamingMorePdl(false);
-    }
-  };
-
-  // Subscribe to real-time progressive streaming updates from browserDb
-  useEffect(() => {
-    if (!isAuthenticated) return;
-    const unsubscribe = browserDb.subscribe(() => {
-      const data = browserDb.searchCompanies(filters);
-      setCompanies(data.items);
-      setTotalCompanies(data.total);
-      setLocalStreamedCount(data.local_streamed_total ?? data.total);
-      setTotalPages(data.total_pages);
-      setMatchingContactsTotal(data.matching_contacts_total);
-      setSyncStatus(browserDb.getStatus());
-      setFacets(browserDb.getFacets(filters.countries));
-    });
-    return unsubscribe;
-  }, [isAuthenticated, filters]);
+  }, [isAuthenticated, password, filters]);
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -334,67 +255,48 @@ export function App() {
     return () => clearTimeout(timer);
   }, [isAuthenticated, fetchCompanies]);
 
-  const handleExportCsv = () => {
-    if (isStaticCloudMode) {
-      const { all_matched } = browserDb.searchCompanies(filters);
-      const role = filters.jobTitle.trim() || 'CEO';
-      const header = [
-        'Company Name',
-        'Trade Name',
-        'Registration Number',
-        'Street',
-        'City',
-        'Country',
-        'SIC Code',
-        'Industry Description',
-        'Annual Revenue (USD)',
-        'Employees Total',
-        'Founding Year',
-        'LinkedIn X-Ray URL',
-      ];
-      const lines = [header.join(',')].concat(
-        all_matched.slice(0, 5000).map((c) =>
-          [
-            `"${(c.company_name || '').replace(/"/g, '""')}"`,
-            `"${(c.trade_name || '').replace(/"/g, '""')}"`,
-            `"${c.registration_number}"`,
-            `"${(c.street || '').replace(/"/g, '""')}"`,
-            `"${c.city || ''}"`,
-            `"${c.country || ''}"`,
-            `"${c.sic_code || ''}"`,
-            `"${(c.industry_description || '').replace(/"/g, '""')}"`,
-            c.revenue_usd || '',
-            c.employees_total || '',
-            c.founding_year || '',
-            `"${buildLinkedInXrayUrl(c.company_name, role)}"`,
-          ].join(',')
-        )
-      );
-      const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const handleExportCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    try {
+      const params = new URLSearchParams();
+      params.set('search_mode', filters.searchMode);
+      if (filters.q.trim()) params.set('q', filters.q.trim());
+      if (filters.jobTitle.trim()) params.set('job_title', filters.jobTitle.trim());
+      if (filters.onlyWithContacts) params.set('only_with_contacts', 'true');
+      if (filters.countries.length > 0) params.set('countries', filters.countries.join(','));
+      if (filters.cities.length > 0) params.set('cities', filters.cities.join(','));
+      if (filters.industryKeyword.trim()) params.set('industry', filters.industryKeyword.trim());
+      if (filters.sicCodes.length > 0) params.set('sic_codes', filters.sicCodes.join(','));
+      if (filters.employeeBrackets.length > 0) {
+        params.set('employee_brackets', filters.employeeBrackets.join(','));
+      }
+      if (filters.revenueMin.trim()) params.set('revenue_min', filters.revenueMin.trim());
+      if (filters.revenueMax.trim()) params.set('revenue_max', filters.revenueMax.trim());
+      params.set('sort_by', filters.sortBy);
+
+      const res = await fetch(apiUrl(`/api/companies/export?${params.toString()}`), {
+        headers: { 'X-App-Password': password },
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(`Export failed (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = 'b2b_companies_export.csv';
       a.click();
-      return;
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      setApiError(err?.message || 'CSV export failed.');
+    } finally {
+      setExportingCsv(false);
     }
-
-    const params = new URLSearchParams();
-    params.set('search_mode', filters.searchMode);
-    if (filters.q.trim()) params.set('q', filters.q.trim());
-    if (filters.jobTitle.trim()) params.set('job_title', filters.jobTitle.trim());
-    if (filters.onlyWithContacts) params.set('only_with_contacts', 'true');
-    if (filters.countries.length > 0) params.set('countries', filters.countries.join(','));
-    if (filters.cities.length > 0) params.set('cities', filters.cities.join(','));
-    if (filters.industryKeyword.trim()) params.set('industry', filters.industryKeyword.trim());
-    if (filters.sicCodes.length > 0) params.set('sic_codes', filters.sicCodes.join(','));
-    if (filters.employeeBrackets.length > 0) {
-      params.set('employee_brackets', filters.employeeBrackets.join(','));
-    }
-    if (filters.revenueMin.trim()) params.set('revenue_min', filters.revenueMin.trim());
-    if (filters.revenueMax.trim()) params.set('revenue_max', filters.revenueMax.trim());
-    params.set('token', password);
-
-    window.open(`/api/companies/export?${params.toString()}`, '_blank');
   };
 
   // Build active filter pills
@@ -524,14 +426,7 @@ export function App() {
                 />
               </div>
               <p className="mt-2 text-[11px] text-slate-400">
-                Saved automatically in your browser after first login. Default local key:{' '}
-                <button
-                  type="button"
-                  onClick={() => setLoginInput('zoominfo2026')}
-                  className="font-mono text-blue-400 hover:underline cursor-pointer"
-                >
-                  zoominfo2026
-                </button>
+                Verified securely against the Cloud Run API and saved in your browser after sign-in.
               </p>
             </div>
 
@@ -578,11 +473,11 @@ export function App() {
           <div className="hidden md:flex items-center gap-2 pl-4 border-l border-slate-800 text-xs">
             <span
               className="px-2.5 py-1 rounded-full bg-emerald-950/80 border border-emerald-700/50 text-emerald-300 font-mono text-[11px]"
-              title="Connected directly to your isolated Google Cloud BigQuery index (growth-marketing-app.b2b_company_index.companies)"
+              title="Connected via authenticated Cloud Run API to Google Cloud BigQuery"
             >
               <strong className="text-emerald-200">31,776,169</strong> Indexed in Google Cloud
             </span>
-            {(syncStatus?.sync.is_running || liveApiSearching) && (
+            {(syncStatus?.sync.is_running || loadingCompanies) && (
               <span className="px-2.5 py-1 rounded-full bg-blue-600/20 border border-blue-500/40 text-blue-300 text-[11px] flex items-center gap-1.5">
                 <Loader2 className="w-3 h-3 animate-spin" />
                 Querying Google Cloud BigQuery...
@@ -610,10 +505,11 @@ export function App() {
             type="button"
             id="export-csv-btn"
             onClick={handleExportCsv}
-            className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            disabled={exportingCsv}
+            className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Export CSV</span>
+            <span>{exportingCsv ? 'Exporting...' : 'Export CSV'}</span>
           </button>
 
           <button
@@ -639,6 +535,19 @@ export function App() {
 
         {/* Right Results Area */}
         <main className="flex-1 flex flex-col min-w-0 bg-white">
+          {apiError && (
+            <div className="px-5 py-2.5 bg-red-50 border-b border-red-200 text-red-700 text-xs flex items-center justify-between">
+              <span>{apiError}</span>
+              <button
+                type="button"
+                onClick={() => fetchCompanies()}
+                className="font-semibold underline cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {/* Subheader: Active Filter Pills & Sort Controls */}
           <div className="px-5 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -650,7 +559,7 @@ export function App() {
                 companies
               </span>
 
-              {liveApiSearching && (
+              {loadingCompanies && (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200">
                   <Loader2 className="w-3 h-3 animate-spin" />
                   Querying Google Cloud BigQuery (31.8M Index)...
@@ -719,7 +628,7 @@ export function App() {
                   <tr>
                     <td colSpan={7} className="py-20 text-center text-slate-500">
                       <Loader2 className="w-6 h-6 animate-spin text-blue-600 mx-auto mb-2" />
-                      Streaming from People Data Labs (32.3M Global Index)...
+                      Querying Google Cloud BigQuery (31.8M Global Index)...
                     </td>
                   </tr>
                 ) : companies.length === 0 ? (
@@ -728,26 +637,10 @@ export function App() {
                       <div className="max-w-sm mx-auto">
                         <Building2 className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                         <div className="text-sm font-semibold text-slate-800">
-                          No companies match the active criteria in current buffer
+                          No companies match the active criteria
                         </div>
                         <p className="text-xs text-slate-500 mt-1">
-                          Click{' '}
-                          <button
-                            type="button"
-                            onClick={handleStreamMorePdl}
-                            className="text-emerald-600 font-semibold hover:underline cursor-pointer"
-                          >
-                            +1,000 PDL Companies
-                          </button>{' '}
-                          in the top bar or open the{' '}
-                          <button
-                            type="button"
-                            onClick={() => setIsDatasetModalOpen(true)}
-                            className="text-blue-600 font-semibold hover:underline cursor-pointer"
-                          >
-                            PDL Stream Manager
-                          </button>{' '}
-                          to pull more partitions from the 32.3M dataset.
+                          Try clearing or broadening one of your filters to search across all 31.8M companies.
                         </p>
                       </div>
                     </td>
